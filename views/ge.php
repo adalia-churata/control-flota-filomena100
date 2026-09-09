@@ -226,18 +226,38 @@ document.addEventListener('DOMContentLoaded', function() {
 // ── Catálogos GE ─────────────────────────────────────────────
 async function cargarUnidadesGE() {
   var data = await api('/api/unidades');
-  // Excluir MEBA
+  // GE del bidón: GRUPO ELECTROGENO (sin MEBA) + unidades marcadas para bidón (ej: MUSTANG)
   geUnidades = data.filter(function(u) {
-    return u.tipo_unidad === 'GRUPO ELECTROGENO' && u.placa !== 'MEBA';
+    if(u.tipo_unidad === 'GRUPO ELECTROGENO' && u.placa !== 'MEBA') return true;
+    // Incluir minicargador/mustang si está en tipo MAQ. PESADA y usa el bidón
+    // (identificado por nombre o un flag — por ahora incluir todas MAQ. PESADA excepto las grandes)
+    if(u.tipo_unidad === 'MAQ. PESADA' && u.placa === 'MUSTANG') return true;
+    return false;
   });
+  // Unidades de FLOTA para consumo ocasional del bidón
+  window._flotaUnidades = data.filter(function(u){ return u.tipo_unidad === 'FLOTA'; });
+
   renderKPIsGE();
-  // Poblar selects
+
+  // Poblar selects de registro y filtro
   ['ge-unidad','kd-unidad','ge-filtro-unidad'].forEach(function(selId) {
     var sel = document.getElementById(selId); if (!sel) return;
+    // Separador GE
+    sel.insertAdjacentHTML('beforeend', '<optgroup label="Grupos Electrógenos / Minicargador">');
     geUnidades.forEach(function(u) {
       sel.insertAdjacentHTML('beforeend',
         '<option value="' + u.id_unidad + '">' + u.placa + '</option>');
     });
+    sel.insertAdjacentHTML('beforeend', '</optgroup>');
+    // Separador FLOTA (consumo ocasional del bidón)
+    if(selId === 'ge-unidad') {
+      sel.insertAdjacentHTML('beforeend', '<optgroup label="── Flota (uso ocasional bidón) ──">');
+      window._flotaUnidades.forEach(function(u) {
+        sel.insertAdjacentHTML('beforeend',
+          '<option value="' + u.id_unidad + '" data-tipo="FLOTA">' + u.placa + ' (flota)</option>');
+      });
+      sel.insertAdjacentHTML('beforeend', '</optgroup>');
+    }
   });
 }
 

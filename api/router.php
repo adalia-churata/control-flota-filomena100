@@ -1019,9 +1019,23 @@ if($r0==='ge'){
         $hora = $d['hora']??date('H:i:s');
 
         // Datos de la unidad
-        $u   = qone('SELECT capacidad_tanque,potencia_kw,consumo_nominal_gal_hora FROM unidad WHERE id_unidad=?',[$idU]);
+        $u   = qone('SELECT capacidad_tanque,potencia_kw,consumo_nominal_gal_hora,tipo_unidad,placa FROM unidad WHERE id_unidad=?',[$idU]);
         $cap = (float)($u['capacidad_tanque']??0);
         $pkw = (float)($u['potencia_kw']??0);
+        $tipo_u = $u['tipo_unidad'] ?? 'GRUPO ELECTROGENO';
+        // Unidad de FLOTA: solo registrar galones en kardex del bidón
+        if($tipo_u === 'FLOTA'){
+            $gll_f=(float)($d['galones_echados']??0);
+            $kard_f=qone("SELECT id_combustible FROM kardex_combustible WHERE tipo_movimiento='ENTRADA' ORDER BY id_kardex DESC LIMIT 1");
+            if($gll_f>0){
+                reg_kardex_ge($idU,'SALIDA',$gll_f,$kard_f['id_combustible']??null,
+                    'Consumo '.($u['placa']??'').' (flota) bidón '.$fecha,$fecha.' '.$hora);
+            }
+            $id_f=qexec('INSERT INTO consumo_grupo_electrogeno(fecha,hora,id_unidad,galones_echados,id_combustible)VALUES(?,?,?,?,?)',
+                [$fecha,$hora,$idU,$gll_f,$kard_f['id_combustible']??null]);
+            jout(['id_registro'=>(int)$id_f,'kardex_registrado'=>$gll_f>0,
+                  'saldo_bidon'=>(float)(qval('SELECT saldo_gll FROM kardex_combustible ORDER BY id_kardex DESC LIMIT 1')??0)],201);
+        }
         $nom = (float)($u['consumo_nominal_gal_hora']??0);
 
         // Porcentajes de tanque y galones echados al GE (desde el bidón)
