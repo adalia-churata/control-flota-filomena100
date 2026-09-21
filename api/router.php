@@ -197,7 +197,7 @@ if($r0==='garita'){
                AND cc.km_vehiculo      IS NOT NULL
              ORDER BY ABS(cc.km_vehiculo - ?) ASC, cc.km_vehiculo DESC
              LIMIT 50",
-            [$km_s, $km_r, $id_u]
+            [$km_s, $km_r, $id_u, ($km_r > 0 ? $km_r : $km_s)]
         );
 
         // Clasificar cada compra con lógica correcta
