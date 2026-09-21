@@ -368,6 +368,7 @@
       ⚡ Corregir erróneos
     </button>
     <button class="btn btn-outline btn-sm" onclick="limpiarNulos()" title="Elimina filas vacías (id_combustible NULL)">🗑 Quitar vacíos</button>
+    <button class="btn btn-outline btn-sm" onclick="limpiarDuplicados()" title="Elimina filas NULL cuando el viaje ya tiene combustible asignado">🧹 Limpiar duplicados</button>
   </div>
   <div class="kpi-grid" style="margin-bottom:var(--gap)" id="diag-kpis"></div>
   <div class="tbl-wrap">
@@ -883,15 +884,9 @@ async function cargarViajesPendientes() {
       ' · '+(v.tipo_actividad||'—')+'</option>');
   });
 
-  // Poblar selector de compras
+  // El selector de compras se pobla dinámicamente al seleccionar un viaje
   const selC = document.getElementById('asign-comb-sel');
-  selC.innerHTML = '<option value="">— Seleccionar compra de combustible —</option>';
-  compras.forEach(cc => {
-    selC.insertAdjacentHTML('beforeend',
-      '<option value="'+cc.id_combustible+'">'+fmtFecha(cc.fecha)+' · '+(cc.placa||'Bidón')+
-      ' · km '+(cc.km_vehiculo!=null?fmt.num(cc.km_vehiculo,1):'—')+
-      ' · '+fmt.num(cc.cantidad_gll,1)+' gll · '+fmt.sol(cc.total)+'</option>');
-  });
+  selC.innerHTML = '<option value="">— Primero selecciona un viaje —</option>';
 
   renderViajesPend(viajes);
 }
@@ -958,13 +953,32 @@ async function seleccionarViaje(id) {
     var enRango     = compras.filter(function(cc){ return cc.relacion==='EN_RANGO'; });
     var posteriores= compras.filter(function(cc){ return cc.relacion==='POSTERIOR'; });
 
+    // Separar tanqueos completos de emergencias entre las sugeridas
+    var sugTanqueos   = sugeridas.filter(function(cc){ return parseInt(cc.tanqueo||1)===1; });
+    var sugEmergencias= sugeridas.filter(function(cc){ return parseInt(cc.tanqueo||1)===0; });
+
     if (sugeridas.length > 0) {
       selC.value = sugeridas[0].id_combustible;
       msg.style.color = 'var(--ok)';
-      msg.innerHTML = sugeridas.length === 1
-        ? '⭐ <strong>Sugerida (' + sugeridas[0].relacion + '):</strong> km ' +
-          fmt.num(sugeridas[0].km_vehiculo,1) + ' · ' + fmt.num(sugeridas[0].cantidad_gll,1) + ' gll · ' + fmtFecha(sugeridas[0].fecha)
-        : '⭐ <strong>' + sugeridas.length + ' compras sugeridas</strong> — selecciona y asigna una a una';
+      if(sugTanqueos.length === 1 && sugEmergencias.length === 0){
+        // Caso normal: 1 tanqueo completo
+        msg.innerHTML = '⭐ <strong>Sugerida:</strong> km ' +
+          fmt.num(sugTanqueos[0].km_vehiculo,1) + ' · ' + fmt.num(sugTanqueos[0].cantidad_gll,1) +
+          ' gll · ' + fmtFecha(sugTanqueos[0].fecha);
+      } else if(sugTanqueos.length === 1 && sugEmergencias.length > 0){
+        // 1 tanqueo + emergencia(s): asignar ambos
+        msg.innerHTML = '⭐ <strong>Sugerida:</strong> km ' + fmt.num(sugTanqueos[0].km_vehiculo,1) +
+          ' · ' + fmt.num(sugTanqueos[0].cantidad_gll,1) + ' gll' +
+          ' + 🚨 ' + sugEmergencias.length + ' emergencia(s) — asigna cada una con el botón';
+      } else if(sugTanqueos.length > 1){
+        // Más de 1 tanqueo completo: solo el primero es el correcto del bloque
+        msg.innerHTML = '⭐ <strong>Sugerida:</strong> km ' + fmt.num(sugTanqueos[0].km_vehiculo,1) +
+          ' · ' + fmt.num(sugTanqueos[0].cantidad_gll,1) + ' gll · ' + fmtFecha(sugTanqueos[0].fecha) +
+          ' <span style="color:var(--text3);font-size:11px">(las demás son de otro bloque)</span>';
+        selC.value = sugTanqueos[0].id_combustible;
+      } else {
+        msg.innerHTML = '⭐ <strong>' + sugeridas.length + ' sugeridas</strong>';
+      }
     } else if (emergencias.length > 0) {
       selC.value = emergencias[0].id_combustible;
       msg.style.color = 'var(--warn)';
@@ -1079,14 +1093,30 @@ async function recalcularAsignaciones() {
   try {
     toast('Analizando y corrigiendo asignaciones...', 'warn');
     var r = await api('/api/compras/recalcular-asignaciones', {method:'POST', body:JSON.stringify({solo_erroneos:true})});
+    // Limpiar filas NULL duplicadas automáticamente
+    try {
+      var r2 = await api('/api/compras/limpiar-duplicados-nulos', {method:'POST'});
+      var dupl = r2.eliminadas || 0;
+    } catch(e) { var dupl = 0; }
+
     toast(
       '✓ ' + r.corregidos + ' corregidas · ' +
       (r.emergencias_propagadas||0) + ' emergencias propagadas · ' +
       r.correctos + ' correctas · ' +
       r.sin_match + ' sin compra válida · ' +
+      (dupl>0 ? dupl + ' filas vacías duplicadas eliminadas · ' : '') +
       r.total + ' revisadas',
       'ok'
     );
+    cargarDiagnostico();
+  } catch(e) { toast('Error: ' + e.message, 'error'); }
+}
+
+async function limpiarDuplicados() {
+  if (!confirm('Eliminar filas vacías de viajes que ya tienen combustible asignado?')) return;
+  try {
+    var r = await api('/api/compras/limpiar-duplicados-nulos', {method:'POST'});
+    toast('Eliminadas ' + r.eliminadas + ' filas duplicadas vacías', 'ok');
     cargarDiagnostico();
   } catch(e) { toast('Error: ' + e.message, 'error'); }
 }
@@ -1263,14 +1293,30 @@ async function recalcularAsignaciones() {
   try {
     toast('Analizando y corrigiendo asignaciones...', 'warn');
     var r = await api('/api/compras/recalcular-asignaciones', {method:'POST', body:JSON.stringify({solo_erroneos:true})});
+    // Limpiar filas NULL duplicadas automáticamente
+    try {
+      var r2 = await api('/api/compras/limpiar-duplicados-nulos', {method:'POST'});
+      var dupl = r2.eliminadas || 0;
+    } catch(e) { var dupl = 0; }
+
     toast(
       '✓ ' + r.corregidos + ' corregidas · ' +
       (r.emergencias_propagadas||0) + ' emergencias propagadas · ' +
       r.correctos + ' correctas · ' +
       r.sin_match + ' sin compra válida · ' +
+      (dupl>0 ? dupl + ' filas vacías duplicadas eliminadas · ' : '') +
       r.total + ' revisadas',
       'ok'
     );
+    cargarDiagnostico();
+  } catch(e) { toast('Error: ' + e.message, 'error'); }
+}
+
+async function limpiarDuplicados() {
+  if (!confirm('Eliminar filas vacías de viajes que ya tienen combustible asignado?')) return;
+  try {
+    var r = await api('/api/compras/limpiar-duplicados-nulos', {method:'POST'});
+    toast('Eliminadas ' + r.eliminadas + ' filas duplicadas vacías', 'ok');
     cargarDiagnostico();
   } catch(e) { toast('Error: ' + e.message, 'error'); }
 }

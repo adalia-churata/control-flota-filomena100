@@ -195,8 +195,8 @@ if($r0==='garita'){
              WHERE cc.id_unidad        = ?
                AND cc.tipo_combustible = 'PETROLEO'
                AND cc.km_vehiculo      IS NOT NULL
-             ORDER BY cc.km_vehiculo DESC
-             LIMIT 30",
+             ORDER BY ABS(cc.km_vehiculo - ?) ASC, cc.km_vehiculo DESC
+             LIMIT 50",
             [$km_s, $km_r, $id_u]
         );
 
