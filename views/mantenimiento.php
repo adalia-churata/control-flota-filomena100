@@ -106,6 +106,7 @@ $hoy = date('Y-m-d');
     <div class="modal-body">
       <input type="hidden" id="hist-id"/>
       <input type="hidden" id="hist-categoria"/>
+      <input type="hidden" id="hist-id-plan"/>
 
       <!-- Banner categoría -->
       <div id="hist-cat-banner" style="border-radius:8px;padding:10px 14px;font-size:13px;font-weight:600;margin-bottom:14px"></div>
@@ -287,6 +288,8 @@ $hoy = date('Y-m-d');
 </div>
 
 <script>
+function uLbl(o){return (o.placa||'')+((o.unidad_desc||o.descripcion)?' · '+(o.unidad_desc||o.descripcion):'');}
+
 /* ══════════════════════════════════════════════════════════
    MANTENIMIENTO
 ══════════════════════════════════════════════════════════ */
@@ -320,7 +323,7 @@ async function cargarUnidadesMant() {
     var sel = document.getElementById(selId); if (!sel) return;
     unidadesCache.forEach(function(u) {
       sel.insertAdjacentHTML('beforeend',
-        '<option value="' + u.id_unidad + '">' + u.placa + ' (' + u.tipo_unidad + ')</option>');
+        '<option value="' + u.id_unidad + '">' + u.placa + (u.descripcion?' · '+u.descripcion:'') + ' (' + u.tipo_unidad + ')</option>');
     });
   });
   // Datalist tipos de mantenimiento
@@ -422,7 +425,7 @@ function renderAlertas() {
               badge +
               (m.es_ge ? '<span style="background:#1a3a5c;color:#fff;border-radius:4px;padding:1px 7px;font-size:11px;font-weight:700">⚡ GE 24/7</span>' : '') +
               '<strong style="font-size:14px">' + m.tarea + '</strong>' +
-              '<span class="text-muted text-sm">— ' + m.placa + '</span>' +
+              '<span class="text-muted text-sm">— ' + uLbl(m) + '</span>' +
             '</div>' +
             '<div style="margin-bottom:8px">' +
               '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text3);margin-bottom:2px">' +
@@ -460,7 +463,7 @@ function abrirModalCompletar(plan) {
   document.getElementById('comp-c-mo').value    = '0';
   document.getElementById('comp-total').textContent = '0.00';
   document.getElementById('comp-info').innerHTML =
-    '<strong>' + plan.tarea + '</strong> — ' + plan.placa + '<br>' +
+    '<strong>' + plan.tarea + '</strong> — ' + uLbl(plan) + '<br>' +
     (plan.frecuencia_km ? 'Cada ' + fmt.num(plan.frecuencia_km,0) + ' km · ' : '') +
     (plan.frecuencia_horas ? 'Cada ' + fmt.num(plan.frecuencia_horas,1) + ' h · ' : '') +
     'Estado: <strong>' + plan.estado + '</strong>';
@@ -539,7 +542,7 @@ function renderHistorial() {
                  : h.tipo_mant_categoria==='CORRECTIVO' ? '🔧 Correctivo' : '📦 Otro';
     return '<tr>' +
       '<td>' + fmtFecha(h.fecha_ejecucion) + '</td>' +
-      '<td><strong>' + h.placa + '</strong></td>' +
+      '<td><strong>' + uLbl(h) + '</strong></td>' +
       '<td><span class="badge ' + catCls + '">' + catLabel + '</span></td>' +
       '<td>' + (h.tipo_mantenimiento||'—') + '<div class="text-xs text-muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (h.descripcion_trabajo||'') + '</div></td>' +
       '<td class="mono">' + (h.km_registro!=null?fmt.num(h.km_registro,0)+' km':'—') + '</td>' +
@@ -629,12 +632,7 @@ function onTareaPlanChange(id_plan_sel) {
     descEl.value = tarea.detalle_trabajo;
   }
 
-  // Guardar id_plan en campo oculto
-  var ipEl = document.getElementById('hist-id-plan');
-  if(!ipEl){
-    document.getElementById('hist-tipo').insertAdjacentHTML('afterend',
-      '<input type="hidden" id="hist-id-plan"/>');
-  }
+  // Guardar id_plan en campo oculto (ya existe en el HTML del modal)
   document.getElementById('hist-id-plan').value = id_plan_sel;
 }
 
@@ -753,7 +751,7 @@ async function eliminarHistorial(id) {
 async function exportarHistorial() {
   if(!historialData.length){ toast('Sin datos','warn'); return; }
   var ws = XLSX.utils.json_to_sheet(historialData.map(function(h){ return {
-    'Fecha':h.fecha_ejecucion,'Unidad':h.placa,'Categoría':h.tipo_mant_categoria||'—',
+    'Fecha':h.fecha_ejecucion,'Unidad':uLbl(h),'Categoría':h.tipo_mant_categoria||'—',
     'Tipo':h.tipo_mantenimiento,'Descripción':h.descripcion_trabajo||'',
     'km':h.km_registro||'','Horómetro':h.horometro_registro||'',
     'Marca':h.marca||'','Repuestos':h.costo_repuestos||0,
@@ -783,7 +781,7 @@ async function cargarDocumentos() {
       '<div style="background:'+bg+';border:1.5px solid '+bord+';border-radius:10px;padding:14px">' +
         '<div style="display:flex;justify-content:space-between;align-items:flex-start">' +
           '<div>' +
-            '<div style="font-size:12px;color:var(--text2);margin-bottom:2px">' + d.placa + '</div>' +
+            '<div style="font-size:12px;color:var(--text2);margin-bottom:2px">' + uLbl(d) + '</div>' +
             '<div style="font-size:14px;font-weight:700">' + d.tipo_documento + '</div>' +
           '</div>' +
           '<span class="badge '+cls+'">' + estado + '</span>' +
@@ -857,7 +855,7 @@ async function cargarLlantas() {
     resumen.forEach(function(r) {
       html +=
         '<div class="kpi-card" style="border-left:3px solid var(--brand)">' +
-          '<div class="kpi-lbl">' + r.placa + ' — Duración promedio</div>' +
+          '<div class="kpi-lbl">' + uLbl(r) + ' — Duración promedio</div>' +
           '<div class="kpi-val brand">' + (r.km_prom?fmt.num(r.km_prom,0)+' km':'—') + '</div>' +
           '<div class="kpi-sub">' +
             r.n_cambios + ' cambios · ' +
@@ -873,7 +871,7 @@ async function cargarLlantas() {
         '</tr></thead><tbody>';
       detalle.forEach(function(d) {
         html += '<tr>' +
-          '<td><strong>' + d.placa + '</strong></td>' +
+          '<td><strong>' + uLbl(d) + '</strong></td>' +
           '<td>' + fmtFecha(d.fecha_ejecucion) + '</td>' +
           '<td class="mono">' + (d.km_registro?fmt.num(d.km_registro,0)+' km':'—') + '</td>' +
           '<td class="mono" style="color:var(--brand)">' + (d.km_duracion?fmt.num(d.km_duracion,0)+' km':'—') + '</td>' +

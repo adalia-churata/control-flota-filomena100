@@ -1000,7 +1000,7 @@ if($r0==='ge'){
         $kwh  = ($horas&&$pkw>0&&$fc) ? round($pkw*$horas*$fc,2) : ($horas&&$pkw>0?round($pkw*$horas,2):null);
 
         // Guardar valores anteriores para actualizar kardex
-        $ant = qone('SELECT galones_echados,galones_consumidos,id_combustible FROM consumo_grupo_electrogeno WHERE id_registro=?',[$id]);
+        $ant = qone('SELECT galones_echados,galones_consumidos,id_combustible,fecha AS fecha_ant FROM consumo_grupo_electrogeno WHERE id_registro=?',[$id]);
         $gllKardexAnt = ((float)($ant['galones_echados']??0))>0 ? (float)$ant['galones_echados'] : (float)($ant['galones_consumidos']??0);
 
         qrows('UPDATE consumo_grupo_electrogeno SET fecha=?,hora=?,id_unidad=?,ci_porcentaje=?,cf_porcentaje=?,galones_echados=?,horometro=?,horas_trabajadas=?,galones_consumidos=?,consumo_gal_hora=?,factor_carga=?,kwh_estimados=? WHERE id_registro=?',
@@ -1008,25 +1008,17 @@ if($r0==='ge'){
 
         // Actualizar kardex: galones que salen del bidón
         $gllKardexNew = $gllEch>0 ? $gllEch : ($gllCons??0);
-        $kex = qone("SELECT id_kardex FROM kardex_combustible WHERE id_unidad=? AND tipo_movimiento='SALIDA' AND observacion LIKE ? ORDER BY id_kardex DESC LIMIT 1",[$idU,'%turno '.$d['fecha'].'%']);
-
+        $kex = ge_kardex_find($id,$idU,(string)($ant['fecha_ant']??$d['fecha'])) ?: ge_kardex_find($id,$idU,$d['fecha']);
         if($kex){
-            // Ya existía registro en kardex — actualizar galones y recalcular saldos
-            if(abs($gllKardexNew-$gllKardexAnt)>0.01){
-                qrows('UPDATE kardex_combustible SET galones=? WHERE id_kardex=?',[$gllKardexNew,$kex['id_kardex']]);
-                // Recalcular saldos solo desde ese id_kardex en adelante
-                $saldo_prev=qone('SELECT saldo_gll FROM kardex_combustible WHERE id_kardex < ? ORDER BY id_kardex DESC LIMIT 1',[$kex['id_kardex']]);
-                $ksal=(float)($saldo_prev['saldo_gll']??0);
-                $kmovs=qall('SELECT id_kardex,tipo_movimiento,galones FROM kardex_combustible WHERE id_kardex >= ? ORDER BY id_kardex ASC',[$kex['id_kardex']]);
-                foreach($kmovs as $km){
-                    $ksal+=$km['tipo_movimiento']==='ENTRADA'?(float)$km['galones']:-(float)$km['galones'];
-                    qrows('UPDATE kardex_combustible SET saldo_gll=? WHERE id_kardex=?',[round($ksal,2),$km['id_kardex']]);
-                }
+            if($gllKardexNew>0){
+                qrows('UPDATE kardex_combustible SET galones=?, observacion=IF(observacion LIKE \'%[GE#%\', observacion, CONCAT(observacion,\' [GE#'.$id.']\')) WHERE id_kardex=?',[$gllKardexNew,$kex['id_kardex']]);
+            } else {
+                qrows('DELETE FROM kardex_combustible WHERE id_kardex=?',[$kex['id_kardex']]);
             }
+            ge_kardex_recalc((int)$kex['id_kardex']);
         } elseif($gllKardexNew>0){
-            // No existía — crear SALIDA en kardex
             $id_comb=$ant['id_combustible']??null;
-            reg_kardex_ge($idU,'SALIDA',$gllKardexNew,$id_comb,'Consumo turno '.$d['fecha']);
+            reg_kardex_ge($idU,'SALIDA',$gllKardexNew,$id_comb,'Consumo turno '.$d['fecha'].' [GE#'.$id.']');
         }
 
         jout(['ok'=>true,'horas_trabajadas'=>$horas,'galones_consumidos'=>$gllCons,'consumo_gal_hora'=>$gph,'factor_carga'=>$fc,'kwh_estimados'=>$kwh]);
@@ -1040,7 +1032,7 @@ if($r0==='ge'){
             // Quitar del kardex
             $gll = ((float)($reg['galones_echados']??0))>0 ? (float)$reg['galones_echados'] : (float)($reg['galones_consumidos']??0);
             if($gll>0){
-                $kex=qone("SELECT id_kardex FROM kardex_combustible WHERE id_unidad=? AND tipo_movimiento='SALIDA' AND observacion LIKE ? ORDER BY id_kardex DESC LIMIT 1",[(int)$reg['id_unidad'],'%turno '.$reg['fecha'].'%']);
+                $kex=ge_kardex_find($id,(int)$reg['id_unidad'],(string)$reg['fecha']);
                 if($kex){
                     $id_kardex_del = $kex['id_kardex'];
                     $saldo_prev_del = qone('SELECT saldo_gll FROM kardex_combustible WHERE id_kardex < ? ORDER BY id_kardex DESC LIMIT 1',[$id_kardex_del]);
@@ -1083,12 +1075,12 @@ if($r0==='ge'){
         if($tipo_u === 'FLOTA'){
             $gll_f=(float)($d['galones_echados']??0);
             $kard_f=qone("SELECT id_combustible FROM kardex_combustible WHERE tipo_movimiento='ENTRADA' ORDER BY id_kardex DESC LIMIT 1");
-            if($gll_f>0){
-                reg_kardex_ge($idU,'SALIDA',$gll_f,$kard_f['id_combustible']??null,
-                    'Consumo '.($u['placa']??'').' (flota) bidón '.$fecha,$fecha.' '.$hora);
-            }
             $id_f=qexec('INSERT INTO consumo_grupo_electrogeno(fecha,hora,id_unidad,galones_echados,id_combustible)VALUES(?,?,?,?,?)',
                 [$fecha,$hora,$idU,$gll_f,$kard_f['id_combustible']??null]);
+            if($gll_f>0){
+                reg_kardex_ge($idU,'SALIDA',$gll_f,$kard_f['id_combustible']??null,
+                    'Consumo '.($u['placa']??'').' (flota) bidón '.$fecha.' [GE#'.$id_f.']',$fecha.' '.$hora);
+            }
             jout(['id_registro'=>(int)$id_f,'kardex_registrado'=>$gll_f>0,
                   'saldo_bidon'=>(float)(qval('SELECT saldo_gll FROM kardex_combustible ORDER BY id_kardex DESC LIMIT 1')??0)],201);
         }
@@ -1145,7 +1137,7 @@ if($r0==='ge'){
         $gllKardex = $gllEch > 0 ? $gllEch : ($gllCons ?? 0);
         if ($gllKardex > 0 && $u_placa !== 'MEBA') {
             reg_kardex_ge($idU, 'SALIDA', $gllKardex, $id_comb,
-                'Consumo ' . $u_placa . ' turno ' . $fecha . ($horas ? ' · '.$horas.'h' : ''),
+                'Consumo ' . $u_placa . ' turno ' . $fecha . ($horas ? ' · '.$horas.'h' : '') . ' [GE#'.$id.']',
                 $fecha . ' ' . $hora);
         }
 
@@ -1368,7 +1360,7 @@ if($r0==='mantenimiento'){
         ));
     }
     if($r1==='historial'&&$m==='GET'){
-        $sql='SELECT hm.*,u.placa,u.tipo_unidad FROM historial_mantenimiento hm JOIN unidad u ON hm.id_unidad=u.id_unidad WHERE 1=1';
+        $sql='SELECT hm.*,u.placa,u.descripcion AS unidad_desc,u.tipo_unidad FROM historial_mantenimiento hm JOIN unidad u ON hm.id_unidad=u.id_unidad WHERE 1=1';
         $p=[];
         if($v=gget('id_unidad')){$sql.=' AND hm.id_unidad=?';$p[]=$v;}
         if($v=gget('tipo_mantenimiento')){$sql.=' AND hm.tipo_mantenimiento=?';$p[]=$v;}
@@ -1454,66 +1446,98 @@ if($r0==='mantenimiento'){
         foreach($fallbackRows as $fb){ $fallbackMap[$fb['id_unidad']][trim(strtoupper($fb['tarea_norm']))]=$fb; }
 
         $planes=qall(
-            "SELECT pm.*,u.placa,u.tipo_unidad
+            "SELECT pm.*,u.placa,u.descripcion AS unidad_desc,u.tipo_unidad
              FROM plan_mantenimiento pm
              JOIN unidad u ON pm.id_unidad=u.id_unidad
              ORDER BY u.placa,pm.tarea"
         );
-        $result=[];
+        // ── Pasada 1: último mantenimiento propio de cada plan ──
+        $P=[];
         foreach($planes as $p2){
-            $id_u     = (int)$p2['id_unidad'];
-            $id_plan  = (int)$p2['id_plan'];
-            $tarea    = $p2['tarea'];
-            $fkm      = (float)($p2['frecuencia_km']??0);
-            $fh       = (float)($p2['frecuencia_horas']??0);
-            $km_act   = (float)($kmMap[$id_u]??0);
-            $h_act    = (float)($hMap[$id_u]??$hgeMap[$id_u]??0);
-
-            // Buscar último: primero por id_plan, luego fallback por nombre
-            $ult = $planMap[$id_plan]
-                ?? $fallbackMap[$id_u][trim(strtoupper($tarea))]
-                ?? null;
-
-            $km_ult   = (float)($ult['km_ult']??0);
-            $h_ult    = (float)($ult['h_ult']??0);
-            $fecha_ult= $ult['fecha_ult']??null;
-
-            $d_km = $fkm>0 ? ($km_act-$km_ult) : null;
-            $d_h  = $fh>0  ? ($h_act-$h_ult)   : null;
-
-            $pct_km = $fkm>0&&$d_km!==null ? round($d_km/$fkm*100,1) : 0;
-            $pct_h  = $fh>0&&$d_h!==null   ? round($d_h/$fh*100,1)   : 0;
-            $pct    = max($pct_km,$pct_h);
-
-            // GE prendidos 24/7 → alertar más temprano (70% PROXIMO, 85% CRITICO)
-            $es_ge = ($p2['tipo_unidad']==='GRUPO ELECTROGENO');
-            $umbral_proximo = $es_ge ? 70 : 75;
-            $umbral_critico = $es_ge ? 85 : 90;
-            $estado = $pct>=100?'VENCIDO':($pct>=$umbral_critico?'CRITICO':($pct>=$umbral_proximo?'PROXIMO':'OK'));
-
-            $prox_km  = $fkm>0 ? round($km_ult+$fkm,0) : null;
-            $prox_h   = $fh>0  ? round($h_ult+$fh,1)   : null;
-            $falta_km = $fkm>0 ? max(0,round(($prox_km??0)-$km_act,0)) : null;
-            $falta_h  = $fh>0  ? max(0,round(($prox_h??0)-$h_act,1))   : null;
-
-            // Para GE: estimar días restantes (24h/día de uso)
-            $dias_rest = null;
-            if($es_ge && $falta_h!==null && $falta_h>0){
-                $dias_rest = round($falta_h/24, 1); // horas restantes / 24h
+            $id_u=(int)$p2['id_unidad']; $id_plan=(int)$p2['id_plan'];
+            $ult=$planMap[$id_plan] ?? $fallbackMap[$id_u][trim(strtoupper($p2['tarea']))] ?? null;
+            $p2['_km_ult']=(float)($ult['km_ult']??0);
+            $p2['_h_ult'] =(float)($ult['h_ult']??0);
+            $p2['_fecha'] =$ult['fecha_ult']??null;
+            $p2['_tiene'] =($ult!==null);
+            $p2['_cubierto_por']=null;
+            $P[]=$p2;
+        }
+        // ── Pasada 2: un mantenimiento mayor (p.ej. 20 000 km) cubre a los menores (5 000, 10 000) ──
+        foreach($P as $i=>$pi){
+            $fk=(float)($pi['frecuencia_km']??0); $fh=(float)($pi['frecuencia_horas']??0);
+            foreach($P as $pj){
+                if($pj['id_plan']==$pi['id_plan']||(int)$pj['id_unidad']!==(int)$pi['id_unidad'])continue;
+                $gk=(float)($pj['frecuencia_km']??0); $gh=(float)($pj['frecuencia_horas']??0);
+                $cubre = ($fk>0&&$gk>$fk&&fmod($gk,$fk)==0.0) || ($fk<=0&&$fh>0&&$gh>$fh&&fmod($gh,$fh)==0.0&&$gk<=0);
+                if(!$cubre||!$pj['_tiene'])continue;
+                $mayor = $fk>0 ? ($pj['_km_ult']>$P[$i]['_km_ult']) : ($pj['_h_ult']>$P[$i]['_h_ult']);
+                if($mayor){
+                    $P[$i]['_km_ult']=$pj['_km_ult']; $P[$i]['_h_ult']=$pj['_h_ult'];
+                    $P[$i]['_fecha']=$pj['_fecha']; $P[$i]['_tiene']=true;
+                    $P[$i]['_cubierto_por']=$pj['tarea'];
+                }
             }
-
-            $result[]=array_merge($p2,[
-                'km_actual'    =>$km_act,  'h_actual'     =>$h_act,
-                'km_ultimo'    =>$km_ult,  'h_ultimo'     =>$h_ult,  'fecha_ultimo'=>$fecha_ult,
-                'km_proximo'   =>$prox_km, 'h_proximo'    =>$prox_h,
-                'delta_km'     =>$d_km,    'delta_h'      =>$d_h,
-                'pct'          =>$pct,     'pct_km'       =>$pct_km, 'pct_h'=>$pct_h,
-                'estado'       =>$estado,
-                'falta_km'     =>$falta_km,'falta_h'      =>$falta_h,
-                'dias_restantes'=>$dias_rest,
-                'es_ge'        =>$es_ge,
-                'tiene_historial'=>($ult!==null),
+        }
+        // ── Pasada 3: cálculo de estado por plan ──
+        $calc=[];
+        foreach($P as $p2){
+            $id_u=(int)$p2['id_unidad'];
+            $fkm=(float)($p2['frecuencia_km']??0); $fh=(float)($p2['frecuencia_horas']??0);
+            $km_act=(float)($kmMap[$id_u]??0); $h_act=(float)($hMap[$id_u]??$hgeMap[$id_u]??0);
+            $km_ult=$p2['_km_ult']; $h_ult=$p2['_h_ult'];
+            $d_km=$fkm>0?($km_act-$km_ult):null; $d_h=$fh>0?($h_act-$h_ult):null;
+            $pct_km=$fkm>0&&$d_km!==null?round($d_km/$fkm*100,1):0;
+            $pct_h =$fh>0&&$d_h!==null?round($d_h/$fh*100,1):0;
+            $pct=max($pct_km,$pct_h);
+            $es_ge=($p2['tipo_unidad']==='GRUPO ELECTROGENO');
+            $up=$es_ge?70:75; $uc=$es_ge?85:90;
+            $estado=$pct>=100?'VENCIDO':($pct>=$uc?'CRITICO':($pct>=$up?'PROXIMO':'OK'));
+            $prox_km=$fkm>0?round($km_ult+$fkm,0):null; $prox_h=$fh>0?round($h_ult+$fh,1):null;
+            $falta_km=$fkm>0?max(0,round(($prox_km??0)-$km_act,0)):null;
+            $falta_h =$fh>0?max(0,round(($prox_h??0)-$h_act,1)):null;
+            $dias_rest=($es_ge&&$falta_h!==null&&$falta_h>0)?round($falta_h/24,1):null;
+            $row=$p2; unset($row['_km_ult'],$row['_h_ult'],$row['_fecha'],$row['_tiene'],$row['_cubierto_por']);
+            $calc[]=array_merge($row,[
+                'km_actual'=>$km_act,'h_actual'=>$h_act,
+                'km_ultimo'=>$km_ult,'h_ultimo'=>$h_ult,'fecha_ultimo'=>$p2['_fecha'],
+                'km_proximo'=>$prox_km,'h_proximo'=>$prox_h,
+                'delta_km'=>$d_km,'delta_h'=>$d_h,
+                'pct'=>$pct,'pct_km'=>$pct_km,'pct_h'=>$pct_h,'estado'=>$estado,
+                'falta_km'=>$falta_km,'falta_h'=>$falta_h,'dias_restantes'=>$dias_rest,
+                'es_ge'=>$es_ge,'tiene_historial'=>$p2['_tiene'],
+                'cubierto_por'=>$p2['_cubierto_por'],
+                '_f'=>$fkm>0?$fkm:$fh,'_m'=>$fkm>0?'km':'h',
+                '_due'=>$fkm>0?($prox_km??0):($prox_h??0),
             ]);
+        }
+        // ── Pasada 4: un solo mantenimiento por vehículo (el que le toca) ──
+        $result=[];
+        if(gget('detalle')==='1'){
+            foreach($calc as $c){unset($c['_f'],$c['_m'],$c['_due']);$result[]=$c;}
+        } else {
+            $porUM=[];
+            foreach($calc as $c){ $porUM[$c['id_unidad'].'|'.$c['_m']][]=$c; }
+            foreach($porUM as $grp){
+                usort($grp,function($a,$b){return $a['_f']<=>$b['_f'];});
+                while($grp){
+                    $base=$grp[0]; $chain=[];$rest=[];
+                    foreach($grp as $g){
+                        if(fmod($g['_f'],$base['_f'])==0.0)$chain[]=$g; else $rest[]=$g;
+                    }
+                    // La mayor que ya vence junto con la base (tolerancia 10% de la base) cubre a las menores
+                    $elegido=$base; $tol=0.10*$base['_f'];
+                    foreach($chain as $g){
+                        if($g['_due']<=$base['_due']+$tol && $g['_f']>=$elegido['_f'])$elegido=$g;
+                    }
+                    $cubre=[];
+                    foreach($chain as $g){ if($g['_f']<$elegido['_f'])$cubre[]=$g['tarea']; }
+                    $elegido['cubre']=$cubre;
+                    unset($elegido['_f'],$elegido['_m'],$elegido['_due']);
+                    $result[]=$elegido;
+                    $grp=$rest;
+                }
+            }
         }
         usort($result,function($a,$b){ return $b['pct']<=>$a['pct']; });
         jout($result);
@@ -1521,7 +1545,7 @@ if($r0==='mantenimiento'){
     // GET /api/mantenimiento/analisis-repuestos?id_unidad=X&tipo=CAMBIO LLANTAS
     if($r1==='analisis-repuestos'){
         $id_u=gget('id_unidad');$tipo=gget('tipo');
-        $sql="SELECT hm.*,u.placa,
+        $sql="SELECT hm.*,u.placa,u.descripcion AS unidad_desc,
                      LAG(hm.fecha_ejecucion) OVER (PARTITION BY hm.id_unidad,hm.tipo_mantenimiento ORDER BY hm.fecha_ejecucion) AS fecha_anterior,
                      LAG(hm.km_registro)     OVER (PARTITION BY hm.id_unidad,hm.tipo_mantenimiento ORDER BY hm.km_registro)     AS km_anterior,
                      DATEDIFF(hm.fecha_ejecucion, LAG(hm.fecha_ejecucion) OVER (PARTITION BY hm.id_unidad,hm.tipo_mantenimiento ORDER BY hm.fecha_ejecucion)) AS dias_duracion,
@@ -1538,7 +1562,7 @@ if($r0==='mantenimiento'){
         foreach($rows as $r3){
             if($r3['dias_duracion']===null)continue;
             $key=$r3['placa'].'|'.$r3['tipo_mantenimiento'];
-            if(!isset($stats[$key]))$stats[$key]=['placa'=>$r3['placa'],'tipo'=>$r3['tipo_mantenimiento'],'n'=>0,'dias'=>[],'km'=>[],'costo'=>[]];
+            if(!isset($stats[$key]))$stats[$key]=['placa'=>$r3['placa'],'unidad_desc'=>$r3['unidad_desc']??null,'tipo'=>$r3['tipo_mantenimiento'],'n'=>0,'dias'=>[],'km'=>[],'costo'=>[]];
             $stats[$key]['n']++;
             if($r3['dias_duracion']>0)$stats[$key]['dias'][]=(int)$r3['dias_duracion'];
             if($r3['km_duracion']>0)$stats[$key]['km'][]=(float)$r3['km_duracion'];
@@ -1547,7 +1571,7 @@ if($r0==='mantenimiento'){
         $resumen=[];
         foreach($stats as $s){
             $resumen[]=[
-                'placa'=>$s['placa'],'tipo'=>$s['tipo'],'n_cambios'=>$s['n'],
+                'placa'=>$s['placa'],'unidad_desc'=>$s['unidad_desc'],'tipo'=>$s['tipo'],'n_cambios'=>$s['n'],
                 'dias_prom'=>$s['dias']?round(array_sum($s['dias'])/count($s['dias']),0):null,
                 'dias_min'=>$s['dias']?min($s['dias']):null,'dias_max'=>$s['dias']?max($s['dias']):null,
                 'km_prom'=>$s['km']?round(array_sum($s['km'])/count($s['km']),0):null,
@@ -2184,6 +2208,7 @@ function run_assignment(int $id_combustible): array {
                     $updated++;
                 }
             }
+        }
     } elseif ($tipo === 'MAQ. PESADA' && $km_T > 0) {
         $km_T1_maq = (float)(qval(
             "SELECT MAX(km_vehiculo) FROM compra_combustible
@@ -2209,6 +2234,19 @@ function run_assignment(int $id_combustible): array {
     ];
 }
 
+function ge_kardex_find(int $id,int $idU,string $fecha){
+    $k=qone("SELECT id_kardex FROM kardex_combustible WHERE tipo_movimiento='SALIDA' AND observacion LIKE ? ORDER BY id_kardex DESC LIMIT 1",['%[GE#'.$id.']%']);
+    if($k) return $k;
+    return qone("SELECT id_kardex FROM kardex_combustible WHERE id_unidad=? AND tipo_movimiento='SALIDA' AND (observacion LIKE ? OR observacion LIKE ?) AND observacion NOT LIKE '%[GE#%' ORDER BY id_kardex DESC LIMIT 1",[$idU,'%turno '.$fecha.'%','%bidón '.$fecha.'%']);
+}
+function ge_kardex_recalc(int $desde):void{
+    $p=qone('SELECT saldo_gll FROM kardex_combustible WHERE id_kardex < ? ORDER BY id_kardex DESC LIMIT 1',[$desde]);
+    $sal=(float)($p['saldo_gll']??0);
+    foreach(qall('SELECT id_kardex,tipo_movimiento,galones FROM kardex_combustible WHERE id_kardex >= ? ORDER BY id_kardex ASC',[$desde]) as $km){
+        $sal+=$km['tipo_movimiento']==='ENTRADA'?(float)$km['galones']:-(float)$km['galones'];
+        qrows('UPDATE kardex_combustible SET saldo_gll=? WHERE id_kardex=?',[round($sal,2),$km['id_kardex']]);
+    }
+}
 function reg_kardex_ge(int $id_u,string $tipo,float $gll,?int $id_comb,string $obs,string $fecha=''):void{
     $ul=qone('SELECT saldo_gll FROM kardex_combustible ORDER BY id_kardex DESC LIMIT 1');
     $saldo=(float)($ul['saldo_gll']??0);
