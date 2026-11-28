@@ -183,7 +183,18 @@ if($r0==='garita'){
             [$id_u, $km_s]
         ) ?? 0);
 
-        // Todos los tanqueos y emergencias del vehículo (últimos 30)
+        // T2: el tanqueo completo cuyo bloque contiene este viaje
+        // km_sal >= T1-MARGEN AND km_ret <= T2+MARGEN → buscar T2 >= km_ret - MARGEN
+        $t2_viaje = qone(
+            "SELECT id_combustible FROM compra_combustible
+             WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
+               AND km_vehiculo IS NOT NULL AND km_vehiculo >= ?
+             ORDER BY km_vehiculo ASC LIMIT 1",
+            [$id_u, $km_r > 0 ? $km_r - $margen : $km_s]
+        );
+        $id_t2 = $t2_viaje ? (int)$t2_viaje['id_combustible'] : 0;
+
+        // Todas las compras cercanas al viaje + siempre incluir T2
         $compras = qall(
             "SELECT cc.id_combustible, cc.fecha, cc.nro_comprobante, cc.tipo_comprobante,
                     cc.cantidad_gll, cc.km_vehiculo, cc.precio_unitario, cc.total, cc.tanqueo,
@@ -195,9 +206,16 @@ if($r0==='garita'){
              WHERE cc.id_unidad        = ?
                AND cc.tipo_combustible = 'PETROLEO'
                AND cc.km_vehiculo      IS NOT NULL
+               AND (
+                   ABS(cc.km_vehiculo - ?) <= 500
+                   OR cc.id_combustible = ?
+               )
              ORDER BY ABS(cc.km_vehiculo - ?) ASC, cc.km_vehiculo DESC
              LIMIT 50",
-            [$km_s, $km_r, $id_u, ($km_r > 0 ? $km_r : $km_s)]
+            [$km_s, $km_r, $id_u,
+             ($km_r > 0 ? $km_r : $km_s),
+             $id_t2,
+             ($km_r > 0 ? $km_r : $km_s)]
         );
 
         // Clasificar cada compra con lógica correcta
@@ -643,42 +661,80 @@ if($r0==='compras'){
             $id_u_emg   = (int)$emg['id_unidad'];
             $km_E       = (float)$emg['km_E'];
             $id_comb_emg= (int)$emg['id_combustible'];
-            // Encontrar el bloque de esta emergencia
-            $t2_e = qone(
-                "SELECT km_vehiculo AS km_T2,
-                        COALESCE((SELECT MAX(cx.km_vehiculo) FROM compra_combustible cx
-                                  WHERE cx.id_unidad=? AND cx.tipo_combustible='PETROLEO'
-                                    AND cx.tanqueo=1 AND cx.km_vehiculo IS NOT NULL
-                                    AND cx.km_vehiculo < cc.km_vehiculo),0) AS km_T1
-                 FROM compra_combustible cc
-                 WHERE cc.id_unidad=? AND cc.tipo_combustible='PETROLEO' AND cc.tanqueo=1
-                   AND cc.km_vehiculo IS NOT NULL AND cc.km_vehiculo >= ?
-                 ORDER BY cc.km_vehiculo ASC LIMIT 1",
-                [$id_u_emg, $id_u_emg, $km_E]
+
+            // Primero: eliminar asignaciones incorrectas de esta emergencia
+            // (viajes donde km_E NO está dentro del trayecto)
+            qrows(
+                "DELETE dc FROM detalle_consumo dc
+                 JOIN control_flota cf ON dc.id_control=cf.id_control
+                 WHERE dc.id_combustible=?
+                   AND (cf.km_salida > ? OR cf.km_retorno < ?)",
+                [$id_comb_emg, $km_E, $km_E]
             );
-            if(!$t2_e) continue;
-            $km_T2_e = (float)$t2_e['km_T2'];
-            $km_T1_e = (float)$t2_e['km_T1'];
-            // Todos los viajes del bloque que no tienen esta emergencia asignada
-            $viajes_bloque_e = qall(
+
+            // Luego: asignar solo al viaje cuyo trayecto CONTIENE km_E
+            $viaje_correcto = qone(
                 "SELECT cf.id_control, cf.km_recorrido
                  FROM control_flota cf
-                 WHERE cf.id_unidad=? AND cf.km_salida>=?-? AND cf.km_retorno<=?+?
-                   AND cf.km_retorno>0
-                   AND NOT EXISTS (
-                       SELECT 1 FROM detalle_consumo dc
-                       WHERE dc.id_control=cf.id_control AND dc.id_combustible=?
-                   )",
-                [$id_u_emg, $km_T1_e, $MARGEN, $km_T2_e, $MARGEN, $id_comb_emg]
+                 WHERE cf.id_unidad=?
+                   AND cf.km_salida  <= ?
+                   AND cf.km_retorno >= ?
+                   AND cf.km_retorno  > 0
+                 ORDER BY cf.km_salida DESC LIMIT 1",
+                [$id_u_emg, $km_E, $km_E]
             );
-            foreach($viajes_bloque_e as $vb){
+            if(!$viaje_correcto) continue;
+
+            $ex=(int)(qval('SELECT COUNT(*) FROM detalle_consumo WHERE id_control=? AND id_combustible=?',
+                [$viaje_correcto['id_control'],$id_comb_emg])??0);
+            if(!$ex){
                 qexec('INSERT INTO detalle_consumo(id_combustible,id_control,km_recorridos)VALUES(?,?,?)',
-                    [$id_comb_emg, (int)$vb['id_control'], $vb['km_recorrido']]);
+                    [$id_comb_emg,(int)$viaje_correcto['id_control'],$viaje_correcto['km_recorrido']]);
                 $emg_propagadas++;
             }
         }
 
-        jout(['ok'=>true,'total'=>count($relaciones),'correctos'=>$correctos,'corregidos'=>$corregidos,'sin_match'=>$eliminados,
+        // Recalcular también maquinaria pesada con lógica de bloque
+        $dias_maq=qall(
+            "SELECT rd.id_control_dia,rd.id_unidad,rd.horometro_inicio,rd.horometro_final,rd.id_combustible
+             FROM retro_control_dia rd
+             JOIN unidad u ON rd.id_unidad=u.id_unidad AND u.tipo_unidad='MAQ. PESADA'
+             WHERE rd.horometro_inicio IS NOT NULL AND rd.horometro_final IS NOT NULL
+               AND rd.id_combustible IS NOT NULL"
+        );
+        $corr_maq=0;
+        foreach($dias_maq as $dm){
+            $h_i=(float)$dm['horometro_inicio'];
+            $h_f=(float)$dm['horometro_final'];
+            $MARGEN_M=0.5;
+            // Buscar T2 correcto para este día
+            $t2_m=qone(
+                "SELECT cc.id_combustible, cc.km_vehiculo AS km_T2,
+                        COALESCE((SELECT MAX(cx.km_vehiculo) FROM compra_combustible cx
+                                  WHERE cx.id_unidad=cc.id_unidad AND cx.tipo_combustible='PETROLEO'
+                                    AND cx.tanqueo=1 AND cx.km_vehiculo < cc.km_vehiculo),0) AS km_T1
+                 FROM compra_combustible cc
+                 WHERE cc.id_unidad=? AND cc.tipo_combustible='PETROLEO' AND cc.tanqueo=1
+                   AND cc.km_vehiculo IS NOT NULL AND cc.km_vehiculo >= ? - ?
+                 ORDER BY cc.km_vehiculo ASC LIMIT 1",
+                [$dm['id_unidad'],$h_f,$MARGEN_M]
+            );
+            if(!$t2_m) continue;
+            $correcto=(int)$t2_m['id_combustible'];
+            $actual=(int)$dm['id_combustible'];
+            $h_i_ok=$h_i>=(float)$t2_m['km_T1']-$MARGEN_M;
+            $h_f_ok=$h_f<=(float)$t2_m['km_T2']+$MARGEN_M;
+            $correcto_ok = $h_f <= (float)$t2_m['km_T2'] + 0.5
+                           && $h_f > (float)$t2_m['km_T1'] + 0.5;
+            if($correcto_ok&&$correcto===$actual) continue;
+            if($correcto_ok&&$correcto!==$actual){
+                qrows('UPDATE retro_control_dia SET id_combustible=? WHERE id_control_dia=?',
+                    [$correcto,$dm['id_control_dia']]);
+                $corr_maq++;
+            }
+        }
+
+        jout(['ok'=>true,'total'=>count($relaciones),'correctos'=>$correctos,'corregidos'=>$corregidos,'sin_match'=>$eliminados,'corregidos_maq'=>$corr_maq,
               'emergencias_propagadas'=>$emg_propagadas,
               'mensaje'=>$corregidos.' corregidas, '.$eliminados.' sin compra válida, '.$emg_propagadas.' emergencias propagadas']);
     }
@@ -2104,63 +2160,46 @@ function run_assignment(int $id_combustible): array {
                 $updated++;
             }
         } else {
-            // Emergencia (tanqueo=0): asignar a TODOS los viajes del mismo bloque
-            // Bloque = [T1, T2] donde T2 es el siguiente tanqueo completo después de km_E
-            // Así Power BI puede sumar galones correctamente por bloque
-
-            // Encontrar T2: próximo tanqueo completo >= km_E
-            $t2_emg = qone(
-                "SELECT km_vehiculo AS km_T2 FROM compra_combustible
-                 WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
-                   AND km_vehiculo IS NOT NULL AND km_vehiculo >= ?
-                 ORDER BY km_vehiculo ASC LIMIT 1",
-                [$c['id_unidad'], $km_T]
-            );
-            // Encontrar T1: tanqueo completo anterior a T2
-            $km_T2_emg = $t2_emg ? (float)$t2_emg['km_T2'] : 999999999;
-            $t1_emg = qone(
-                "SELECT km_vehiculo AS km_T1 FROM compra_combustible
-                 WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
-                   AND km_vehiculo IS NOT NULL AND km_vehiculo < ?
-                 ORDER BY km_vehiculo DESC LIMIT 1",
-                [$c['id_unidad'], $km_T2_emg]
-            );
-            $km_T1_emg = $t1_emg ? (float)$t1_emg['km_T1'] : 0;
-
-            // Todos los viajes del bloque [T1, T2]
-            $viajes_bloque_emg = qall(
+            // Emergencia (tanqueo=0): asignar SOLO al viaje cuyo trayecto contiene km_E
+            // km_salida <= km_E <= km_retorno
+            $viaje_emg = qone(
                 "SELECT cf.id_control, cf.km_recorrido
                  FROM control_flota cf
                  WHERE cf.id_unidad  = ?
-                   AND cf.km_salida  IS NOT NULL
-                   AND cf.km_retorno IS NOT NULL AND cf.km_retorno > 0
-                   AND cf.km_salida  > ?
-                   AND cf.km_retorno <= ? + ?",
-                [$c['id_unidad'], $km_T1_emg, $km_T2_emg, $margen]
+                   AND cf.km_salida  <= ?
+                   AND cf.km_retorno >= ?
+                   AND cf.km_retorno  > 0
+                 ORDER BY cf.km_salida DESC LIMIT 1",
+                [$c['id_unidad'], $km_T, $km_T]
             );
-
-            foreach($viajes_bloque_emg as $v){
-                $id_ctrl = (int)$v['id_control'];
+            if($viaje_emg){
+                $id_ctrl_emg = (int)$viaje_emg['id_control'];
                 $ex = (int)(qval(
                     'SELECT COUNT(*) FROM detalle_consumo WHERE id_control=? AND id_combustible=?',
-                    [$id_ctrl, $id_combustible]
+                    [$id_ctrl_emg, $id_combustible]
                 ) ?? 0);
                 if(!$ex){
                     qexec('INSERT INTO detalle_consumo(id_combustible,id_control,km_recorridos)VALUES(?,?,?)',
-                        [$id_combustible, $id_ctrl, $v['km_recorrido']]);
+                        [$id_combustible, $id_ctrl_emg, $viaje_emg['km_recorrido']]);
                     $updated++;
                 }
             }
-        }
     } elseif ($tipo === 'MAQ. PESADA' && $km_T > 0) {
+        $km_T1_maq = (float)(qval(
+            "SELECT MAX(km_vehiculo) FROM compra_combustible
+             WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
+               AND km_vehiculo IS NOT NULL AND km_vehiculo < ?",
+            [$c['id_unidad'], $km_T]
+        ) ?? 0);
         $updated = qrows(
             "UPDATE retro_control_dia SET id_combustible=?
              WHERE id_unidad=? AND id_combustible IS NULL
-               AND horometro_inicio IS NOT NULL AND horometro_final IS NOT NULL
-               AND horometro_inicio < ? AND (horometro_final - ?) <= 0.5",
-            [$id_combustible, $c['id_unidad'], $km_T, $km_T]
+               AND horometro_final IS NOT NULL
+               AND horometro_final > ? + 0.5
+               AND horometro_final <= ? + 0.5",
+            [$id_combustible, $c['id_unidad'], $km_T1_maq, $km_T]
         );
-    }
+    } // end if FLOTA
 
     return [
         'rows_updated' => $updated,
@@ -2170,110 +2209,117 @@ function run_assignment(int $id_combustible): array {
     ];
 }
 
+function reg_kardex_ge(int $id_u,string $tipo,float $gll,?int $id_comb,string $obs,string $fecha=''):void{
+    $ul=qone('SELECT saldo_gll FROM kardex_combustible ORDER BY id_kardex DESC LIMIT 1');
+    $saldo=(float)($ul['saldo_gll']??0);
+    $nuevo=$tipo==='ENTRADA'?$saldo+$gll:$saldo-$gll;
+    $f = $fecha!=='' ? $fecha : date('Y-m-d H:i:s');
+    qexec('INSERT INTO kardex_combustible(fecha,id_unidad,tipo_movimiento,galones,id_combustible,observacion,saldo_gll)VALUES(?,?,?,?,?,?,?)',
+        [$f,$id_u,$tipo,$gll,$id_comb,$obs,round($nuevo,2)]);
+}
+
+function run_assignment_maq(int $id_u,float $h_ini,float $h_fin,int $id_dia):array{
+    // Regla: primer tanqueo donde km_vehiculo >= horometro_final - 0.5
+    $MARGEN = 0.5;
+    $t2 = qone(
+        "SELECT id_combustible, km_vehiculo AS km_T2
+         FROM compra_combustible
+         WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
+           AND km_vehiculo IS NOT NULL AND km_vehiculo >= ? - ?
+         ORDER BY km_vehiculo ASC LIMIT 1",
+        [$id_u, $h_fin, $MARGEN]
+    );
+    if(!$t2) return ['asignado'=>false,'motivo'=>'sin tanqueo >= horometro_final'];
+    qrows('UPDATE retro_control_dia SET id_combustible=? WHERE id_control_dia=? AND id_combustible IS NULL',
+        [$t2['id_combustible'], $id_dia]);
+    return ['asignado'=>true,'id_combustible'=>$t2['id_combustible'],'km_T2'=>$t2['km_T2']];
+}
+
+function run_assignment_maq_bulk(int $id_combustible):array{
+    $c=qone('SELECT * FROM compra_combustible WHERE id_combustible=?',[$id_combustible]);
+    if(!$c||($c['tipo_combustible']??'')!=='PETROLEO')return['rows_updated'=>0];
+    $km_T2=(float)($c['km_vehiculo']??0);
+    if($km_T2<=0)return['rows_updated'=>0,'msg'=>'Sin horometro en compra'];
+    $MARGEN=0.5;
+    $km_T1=(float)(qval(
+        "SELECT MAX(km_vehiculo) FROM compra_combustible
+         WHERE id_unidad=? AND tipo_combustible='PETROLEO'
+           AND tanqueo=1 AND km_vehiculo IS NOT NULL AND km_vehiculo < ?",
+        [$c['id_unidad'],$km_T2]
+    )??0);
+    $updated=qrows(
+        "UPDATE retro_control_dia SET id_combustible=?
+         WHERE id_unidad=? AND id_combustible IS NULL
+           AND horometro_final IS NOT NULL
+           AND horometro_final > ? + ?
+           AND horometro_final <= ? + ?",
+        [$id_combustible,$c['id_unidad'],$km_T1,$MARGEN,$km_T2,$MARGEN]
+    );
+    return['rows_updated'=>$updated,'tipo'=>'MAQ. PESADA','horometro_T1'=>$km_T1,'horometro_T2'=>$km_T2];
+}
+
 function run_assignment_viaje(int $id_ctrl, int $id_u, float $km_sal, float $km_ret): array {
     if($km_sal<=0) return ['asignado'=>false,'motivo'=>'sin km_salida'];
     $MARGEN = 4;
     $km_rec = (float)(qval('SELECT km_recorrido FROM control_flota WHERE id_control=?',[$id_ctrl])??0);
 
-    // LÓGICA DE BLOQUE:
-    // Este viaje pertenece al tanqueo T2 donde:
-    //   km_salida > T1 (anterior) AND km_retorno <= T2 + MARGEN
-    //
-    // Buscar T2: el tanqueo completo más reciente tal que km_retorno <= km_T2 + MARGEN
-    $candidatas = [];
-
     if($km_ret > 0){
-        // Viaje completado: buscar el tanqueo T2 que cierra este bloque
-        // T2 debe cumplir: km_ret <= T2 + MARGEN  (retornó antes/en el tanqueo)
-        // Y T1 < km_sal  (salió después del tanqueo anterior a T2)
+        $km_ret_min = max(0, $km_ret - $MARGEN);
         $tanqueos_candidatos = qall(
             "SELECT cc.id_combustible, cc.km_vehiculo AS km_T2,
                     COALESCE((
                         SELECT MAX(cx.km_vehiculo) FROM compra_combustible cx
                         WHERE cx.id_unidad=? AND cx.tipo_combustible='PETROLEO'
-                          AND cx.tanqueo=1 AND cx.km_vehiculo < cc.km_vehiculo
+                          AND cx.tanqueo=1 AND cx.km_vehiculo IS NOT NULL
+                          AND cx.km_vehiculo < cc.km_vehiculo
                     ), 0) AS km_T1
              FROM compra_combustible cc
              WHERE cc.id_unidad=? AND cc.tipo_combustible='PETROLEO'
                AND cc.tanqueo=1 AND cc.km_vehiculo IS NOT NULL
                AND cc.km_vehiculo >= ?
              ORDER BY cc.km_vehiculo ASC",
-            [$id_u, $id_u, max(0, $km_ret - $MARGEN)]
+            [$id_u, $id_u, $km_ret_min]
         );
-
+        $candidatas = [];
         foreach($tanqueos_candidatos as $t){
             $km_T2 = (float)$t['km_T2'];
             $km_T1 = (float)$t['km_T1'];
-            // Verificar que el viaje cae en este bloque
-            if($km_sal > $km_T1 && $km_ret <= $km_T2 + $MARGEN){
-                $candidatas[] = [
-                    'id_combustible' => $t['id_combustible'],
-                    'km_vehiculo'    => $km_T2,
-                    'tanqueo'        => 1,
-                    'relacion'       => 'BLOQUE',
-                ];
-                break; // un viaje pertenece a un solo bloque
+            if($km_sal >= $km_T1 - $MARGEN && $km_ret <= $km_T2 + $MARGEN){
+                $candidatas[] = ['id_combustible'=>$t['id_combustible'],'km_vehiculo'=>$km_T2,'tanqueo'=>1,'relacion'=>'BLOQUE'];
+                break;
             }
         }
-
-        // Agregar emergencias del mismo bloque [T1, T2]
-        // Una emergencia pertenece al bloque aunque no esté en el trayecto exacto del viaje
-        // porque sus galones se consumieron en algún viaje de ese bloque
-        if(!empty($candidatas)){
-            $t2_bloque = (float)($candidatas[0]['km_vehiculo'] ?? 0);
-            $t1_bloque = (float)(qval(
-                "SELECT MAX(km_vehiculo) FROM compra_combustible
-                 WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
-                   AND km_vehiculo IS NOT NULL AND km_vehiculo < ?",
-                [$id_u, $t2_bloque]
-            ) ?? 0);
-            $emergencias = qall(
-                "SELECT id_combustible, km_vehiculo, 0 AS tanqueo, 'EMERGENCIA' AS relacion
-                 FROM compra_combustible
-                 WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=0
-                   AND km_vehiculo IS NOT NULL
-                   AND km_vehiculo > ? AND km_vehiculo <= ?
-                 ORDER BY km_vehiculo ASC",
-                [$id_u, $t1_bloque, $t2_bloque]
-            );
-        } else {
-            // Sin tanqueo propio: emergencias dentro del trayecto
-            $emergencias = qall(
-                "SELECT id_combustible, km_vehiculo, 0 AS tanqueo, 'EMERGENCIA' AS relacion
-                 FROM compra_combustible
-                 WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=0
-                   AND km_vehiculo IS NOT NULL
-                   AND km_vehiculo >= ? AND km_vehiculo <= ?
-                 ORDER BY km_vehiculo ASC",
-                [$id_u, $km_sal, $km_ret]
-            );
-        }
+        // Emergencias dentro del trayecto
+        $emergencias = qall(
+            "SELECT id_combustible, km_vehiculo, 0 AS tanqueo, 'EMERGENCIA' AS relacion
+             FROM compra_combustible
+             WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=0
+               AND km_vehiculo IS NOT NULL AND km_vehiculo >= ? AND km_vehiculo <= ?
+             ORDER BY km_vehiculo ASC",
+            [$id_u, $km_sal, $km_ret]
+        );
         $candidatas = array_merge($candidatas, $emergencias);
-
     } else {
-        // Viaje en curso: buscar tanqueo muy cercano a la salida
         $km_sal_max = $km_sal + $MARGEN;
         $tanq_inicio = qone(
             "SELECT id_combustible, km_vehiculo, 1 AS tanqueo, 'INICIO' AS relacion
              FROM compra_combustible
              WHERE id_unidad=? AND tipo_combustible='PETROLEO' AND tanqueo=1
-               AND km_vehiculo IS NOT NULL
-               AND km_vehiculo >= ? AND km_vehiculo <= ?
+               AND km_vehiculo IS NOT NULL AND km_vehiculo >= ? AND km_vehiculo <= ?
              ORDER BY km_vehiculo ASC LIMIT 1",
             [$id_u, $km_sal, $km_sal_max]
         );
-        if($tanq_inicio) $candidatas[] = $tanq_inicio;
+        $candidatas = $tanq_inicio ? [$tanq_inicio] : [];
     }
+
     if(!$candidatas) return ['asignado'=>false,'motivo'=>'sin tanqueo encontrado'];
 
     $asignados = [];
     $fila_null = qone('SELECT id_detalle FROM detalle_consumo WHERE id_control=? AND id_combustible IS NULL LIMIT 1',[$id_ctrl]);
-
     foreach($candidatas as $cp){
         $id_comb = (int)$cp['id_combustible'];
         $ex = (int)(qval('SELECT COUNT(*) FROM detalle_consumo WHERE id_control=? AND id_combustible=?',[$id_ctrl,$id_comb])??0);
-        if($ex){ continue; }
-
+        if($ex) continue;
         if($fila_null){
             qrows('UPDATE detalle_consumo SET id_combustible=?,km_recorridos=? WHERE id_detalle=?',
                 [$id_comb,$km_rec,$fila_null['id_detalle']]);
@@ -2284,49 +2330,5 @@ function run_assignment_viaje(int $id_ctrl, int $id_u, float $km_sal, float $km_
         }
         $asignados[] = $id_comb;
     }
-
     return ['asignado'=>count($asignados)>0,'n_tanqueos'=>count($asignados),'id_combustibles'=>$asignados];
-}
-
-function reg_kardex_ge(int $id_u,string $tipo,float $gll,?int $id_comb,string $obs,string $fecha=''):void{
-    // El bidon es compartido: el saldo es el ultimo saldo global de todos los GE
-    $ul=qone('SELECT saldo_gll FROM kardex_combustible ORDER BY id_kardex DESC LIMIT 1');
-    $saldo=(float)($ul['saldo_gll']??0);
-    $nuevo=$tipo==='ENTRADA'?$saldo+$gll:$saldo-$gll;
-    $f = $fecha!=='' ? $fecha : date('Y-m-d H:i:s');
-    qexec('INSERT INTO kardex_combustible(fecha,id_unidad,tipo_movimiento,galones,id_combustible,observacion,saldo_gll)VALUES(?,?,?,?,?,?,?)',
-        [$f,$id_u,$tipo,$gll,$id_comb,$obs,round($nuevo,2)]);
-}
-
-function run_assignment_maq(int $id_u,float $h_ini,float $h_fin,int $id_dia):array{
-    $comb=qone(
-        "SELECT id_combustible,km_vehiculo FROM compra_combustible
-         WHERE id_unidad=? AND tipo_combustible='PETROLEO'
-           AND km_vehiculo IS NOT NULL AND km_vehiculo>=?
-         ORDER BY km_vehiculo ASC LIMIT 1",
-        [$id_u,$h_ini]
-    );
-    if(!$comb)return['asignado'=>false];
-    qrows('UPDATE retro_control_dia SET id_combustible=? WHERE id_control_dia=? AND id_combustible IS NULL',
-        [$comb['id_combustible'],$id_dia]);
-    return['asignado'=>true,'id_combustible'=>$comb['id_combustible']];
-}
-
-function run_assignment_maq_bulk(int $id_combustible):array{
-    $c=qone('SELECT * FROM compra_combustible WHERE id_combustible=?',[$id_combustible]);
-    if(!$c||($c['tipo_combustible']??'')!=='PETROLEO')return['rows_updated'=>0];
-    $km_T=(float)($c['km_vehiculo']??0);
-    if($km_T<=0)return['rows_updated'=>0,'msg'=>'Sin horometro en compra'];
-    $updated=qrows(
-        "UPDATE retro_control_dia
-         SET id_combustible=?
-         WHERE id_unidad=?
-           AND id_combustible IS NULL
-           AND horometro_inicio IS NOT NULL
-           AND horometro_final IS NOT NULL
-           AND horometro_inicio <= ?
-           AND horometro_final >= ?",
-        [$id_combustible,$c['id_unidad'],$km_T,$km_T]
-    );
-    return['rows_updated'=>$updated,'tipo'=>'MAQ. PESADA','horometro_tanqueo'=>$km_T];
 }
